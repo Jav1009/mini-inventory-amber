@@ -6,6 +6,7 @@ const pool = require('../config/db');
 // You can still use email util, but send OTP instead of link.
 // Example function to add: sendPasswordResetOtp(email, otp)
 const emailUtil = require('../utils/email');
+const Email = require('../utils/email');
 
 function signToken(userId) {
     return jwt.sign({ userId }, process.env.JWT_SECRET, {
@@ -25,6 +26,13 @@ const OTP_EXPIRES_MINUTES = 10;
  */
 function otpPepper() {
     return process.env.OTP_PEPPER || process.env.JWT_SECRET; // fallback, but better to have OTP_PEPPER
+}
+
+function generateNumericOtp(len = OTP_LENGTH) {
+    // Generate a number from 0 to 999999 and then pad it
+    const max = 10 ** len;
+    const n = crypto.randomInt(0, max);
+    return String(n).padStart(len, '0');
 }
 
 function hashOtp(otp) {
@@ -142,6 +150,132 @@ exports.login = async (req, res, next) => {
                 },
             },
 
+        });
+
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.forgotPassword = async (req, res, next) => {
+    try {
+        const { email } = req.body;
+        if (!email) {
+            res.status(400);
+            throw new Error('Email is required');
+        }
+        const [rows] = await pool.query(
+            `SELECT id, email, first_name, last_name FROM users WHERE email = ? AND is_active = 1`,
+            [email]
+        );
+
+        if (rows.length === 0) {
+            res.status(200).json({
+                status: "success",
+                message: "If that email exists, an OTP was already sent",
+                data: null
+            });
+        }
+        const user = rows[0];
+
+
+        //Step 1: Generate the OTP
+        const otp = generateNumericOtp(OTP_LENGTH);
+
+        //Step 2: Hash the OTP and store it in the reset_token_hash plus the expiry date
+        const otpHash = hashOtp(otp);
+        const expires = new Date(Date.now() + OTP_EXPIRES_MINUTES * 60 * 1000);
+        await pool.query(
+            `UPDATE users SET reset_token_hash = ?, reset_token_expires = ? WHERE id = ?`,
+            [otpHash, expires, user.id]
+        );
+
+        //Step 3: Send the OTP in an email
+        const fullName = `${user.first_name} ${user.last_name}`.trim();
+        await new Email({
+            full_name: fullName,
+            subject: "Reset your password (OTP)",
+            email: user.email,
+            resetCode: otp
+        }).sendPasswordReset();
+
+        //Step 4: Respond with a success message
+        return res.status(200).json({
+            status: "success",
+            message: "OTP was sent",
+            data: null
+        });
+
+    } catch (err) {
+        next(err);
+    }
+};
+
+exports.resetPassword = async (req, res, next) => {
+    try {
+        const { email, otp, newPassword } = req.body;
+
+        if (!email || !otp || !newPassword) {
+            res.status(400);
+            throw new Error('Email, OTP and Password are required');
+        }
+
+        const [rows] = await pool.query(
+            `SELECT id, email, first_name, last_name, reset_token_hash, reset_token_expires 
+            FROM users 
+            WHERE email = ? AND is_active = 1`,
+            [email]
+        );
+
+        if (rows.length === 0) {
+            return res.status(400).json({
+                status: "error",
+                message: "Invalid or expired OTP",
+                data: null
+            });
+        }
+        const user = rows[0];
+
+        if (!user.reset_token_hash || !user.reset_token_expires) {
+            return res.status(400).json({
+                status: "error",
+                message: "Invalid or expired OTP",
+                data: null
+            });
+        }
+
+        const now = new Date();
+        const expires = new Date(user.reset_token_expires);
+        if (now > expires) {
+            return res.status(400).json({
+                status: "error",
+                message: "Invalid or expired OTP",
+                data: null
+            });
+        };
+
+        const otpHash = hashOtp(otp);
+        if (otpHash !== user.reset_token_hash) {
+            return res.status(400).json({
+                status: "error",
+                message: "Invalid or expired OTP",
+                data: null
+            });
+        };
+
+        const new_password = await bcrypt.hash(newPassword, 10);
+        await pool.query(
+            `UPDATE users 
+            SET password_hash = ?, reset_token_hash = NULL, reset_token_expires = NULL
+            WHERE id = ?
+            `,
+            [new_password, user.id]
+        );
+
+        return res.status(200).json({
+            status: "success",
+            message: "Password was reset successfully",
+            data: null
         });
 
     } catch (err) {
